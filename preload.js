@@ -95,6 +95,7 @@ contextBridge.exposeInMainWorld('api', {
   // Auth
   login: (email, password) => ipcRenderer.invoke('auth:login', email, password),
   loginWithGoogle: () => ipcRenderer.invoke('auth:google'),
+  cancelGoogleLogin: () => ipcRenderer.invoke('auth:google-cancel'),
   register: (email, password) => ipcRenderer.invoke('auth:register', email, password),
   logout: () => ipcRenderer.invoke('auth:logout'),
   getSession: () => ipcRenderer.invoke('auth:session'),

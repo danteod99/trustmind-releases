@@ -40,6 +40,7 @@ const { saveSession, loadSession, clearSession } = require('./src/auth/session')
 const { getDeviceFingerprint, getDeviceName, registerDevice } = require('./src/auth/device');
 const { getCurrentTier, saveTierCache, loadTierCache } = require('./src/auth/license');
 const { isProFeature, requirePro, FREE_PROFILE_LIMIT } = require('./src/auth/gates');
+const { startGoogleOAuth, cancelGoogleOAuth } = require('./src/auth/googleOAuth');
 const { encrypt: encryptField, decrypt: decryptField } = require('./src/db/crypto');
 
 let mainWindow;
@@ -410,6 +411,7 @@ app.on('window-all-closed', () => {
   // Stop the scheduler before closing
   stopSchedulerExecutor();
   stopTierRevalidation();
+  cancelGoogleOAuth().catch(() => {});
   // Close all open browsers on exit
   const active = getActiveBrowsers();
   for (const [profileId] of active) {
@@ -454,118 +456,66 @@ ipcMain.handle('auth:login', async (_, email, password) => {
 
 ipcMain.handle('auth:google', async () => {
   try {
-    const { SUPABASE_URL, SUPABASE_ANON_KEY } = require('./src/auth/supabase');
+    const { SUPABASE_URL } = require('./src/auth/supabase');
+    const supabase = getSupabase();
 
-    // Build the Google OAuth URL via Supabase
-    const redirectUrl = 'http://localhost:54321/auth/callback';
-    const authUrl = `${SUPABASE_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(redirectUrl)}`;
-
-    // Open a new window for Google login
-    const authWindow = new BrowserWindow({
-      width: 500,
-      height: 700,
-      show: true,
-      webPreferences: { nodeIntegration: false, contextIsolation: true },
+    const oauthResult = await startGoogleOAuth({
+      supabaseUrl: SUPABASE_URL,
+      supabase,
+      openExternal: (url) => shell.openExternal(url),
     });
 
-    authWindow.loadURL(authUrl);
+    if (oauthResult.error) {
+      return { error: oauthResult.error };
+    }
 
-    return new Promise((resolve) => {
-      // Listen for the redirect with the tokens
-      authWindow.webContents.on('will-redirect', async (event, url) => {
-        if (url.startsWith(redirectUrl) || url.includes('access_token') || url.includes('#access_token')) {
-          event.preventDefault();
-          authWindow.close();
-
-          try {
-            // Extract tokens from URL fragment
-            const hashParams = new URL(url.replace('#', '?')).searchParams;
-            const access_token = hashParams.get('access_token');
-            const refresh_token = hashParams.get('refresh_token');
-
-            if (!access_token) {
-              resolve({ error: 'No se obtuvo token de Google' });
-              return;
-            }
-
-            // Set the session in Supabase
-            const supabase = getSupabase();
-            const { data, error } = await supabase.auth.setSession({ access_token, refresh_token });
-            if (error) { resolve({ error: error.message }); return; }
-
-            const user = data.user;
-            const session = data.session;
-            saveSession({ access_token: session.access_token, refresh_token: session.refresh_token, user });
-
-            // Register device
-            const fingerprint = getDeviceFingerprint();
-            const deviceName = getDeviceName();
-            await registerDevice(supabase, user.id, fingerprint, deviceName);
-
-            // Get tier
-            const db = getDb();
-            const tier = await getCurrentTier(supabase, user.id);
-            saveTierCache(db, user.id, tier, null);
-            currentUser = user;
-            cachedTier = tier;
-            startTierRevalidation();
-
-            if (mainWindow) mainWindow.webContents.send('auth:state-change', { user: { id: user.id, email: user.email }, tier });
-            resolve({ user: { id: user.id, email: user.email }, tier });
-          } catch (err) {
-            resolve({ error: err.message });
-          }
-        }
-      });
-
-      // Also handle navigation (some OAuth flows use navigation instead of redirect)
-      authWindow.webContents.on('will-navigate', async (event, url) => {
-        if (url.includes('access_token') || url.includes('#access_token') || url.startsWith(redirectUrl)) {
-          event.preventDefault();
-          authWindow.close();
-
-          try {
-            const hashParams = new URL(url.replace('#', '?')).searchParams;
-            const access_token = hashParams.get('access_token');
-            const refresh_token = hashParams.get('refresh_token');
-
-            if (!access_token) { resolve({ error: 'No se obtuvo token de Google' }); return; }
-
-            const supabase = getSupabase();
-            const { data, error } = await supabase.auth.setSession({ access_token, refresh_token });
-            if (error) { resolve({ error: error.message }); return; }
-
-            const user = data.user;
-            const session = data.session;
-            saveSession({ access_token: session.access_token, refresh_token: session.refresh_token, user });
-
-            const fingerprint = getDeviceFingerprint();
-            const deviceName = getDeviceName();
-            await registerDevice(supabase, user.id, fingerprint, deviceName);
-
-            const db = getDb();
-            const tier = await getCurrentTier(supabase, user.id);
-            saveTierCache(db, user.id, tier, null);
-            currentUser = user;
-            cachedTier = tier;
-            startTierRevalidation();
-
-            if (mainWindow) mainWindow.webContents.send('auth:state-change', { user: { id: user.id, email: user.email }, tier });
-            resolve({ user: { id: user.id, email: user.email }, tier });
-          } catch (err) {
-            resolve({ error: err.message });
-          }
-        }
-      });
-
-      // Handle window close without completing
-      authWindow.on('closed', () => {
-        resolve({ error: 'Login cancelado' });
-      });
+    const { user, session } = oauthResult;
+    saveSession({
+      access_token: session.access_token,
+      refresh_token: session.refresh_token,
+      user,
     });
+
+    // Register device (non-blocking)
+    try {
+      const fingerprint = getDeviceFingerprint();
+      const deviceName = getDeviceName();
+      await registerDevice(supabase, user.id, fingerprint, deviceName);
+    } catch (e) {
+      console.warn('[Auth] Device registration failed (non-blocking):', e.message);
+    }
+
+    // Get tier (non-blocking)
+    let tier = 'free';
+    const db = getDb();
+    try {
+      tier = await getCurrentTier(supabase, user.id);
+      saveTierCache(db, user.id, tier, null);
+    } catch (e) {
+      console.warn('[Auth] Tier check failed, defaulting to free:', e.message);
+    }
+
+    currentUser = user;
+    cachedTier = tier;
+    startTierRevalidation();
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      if (process.platform === 'darwin') app.focus({ steal: true });
+      mainWindow.webContents.send('auth:state-change', { user: { id: user.id, email: user.email }, tier });
+    }
+
+    return { user: { id: user.id, email: user.email }, tier };
   } catch (err) {
     return { error: err.message };
   }
+});
+
+ipcMain.handle('auth:google-cancel', async () => {
+  await cancelGoogleOAuth();
+  return { ok: true };
 });
 
 ipcMain.handle('auth:register', async (_, email, password) => {
