@@ -565,6 +565,30 @@ ipcMain.handle('auth:logout', async () => {
   }
 });
 
+// Guardar en disco cada sesion renovada. El cliente Supabase renueva el token
+// solo (autoRefreshToken) y Supabase rota el refresh token: si no guardamos el
+// nuevo, al reabrir la app el guardado ya fue usado ("Already Used") y la app
+// quedaba en modo offline (sin saldo ni datos del servidor).
+let authPersistenceReady = false;
+function ensureAuthPersistence() {
+  if (authPersistenceReady) return;
+  authPersistenceReady = true;
+  try {
+    getSupabase().auth.onAuthStateChange((event, session) => {
+      if ((event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN') && session?.refresh_token) {
+        try {
+          saveSession({ access_token: session.access_token, refresh_token: session.refresh_token, user: session.user });
+        } catch (e) {
+          console.warn('[Auth] No se pudo guardar la sesion renovada:', e.message);
+        }
+      }
+    });
+  } catch (e) {
+    console.warn('[Auth] No se pudo activar el guardado de sesion:', e.message);
+  }
+}
+ensureAuthPersistence();
+
 ipcMain.handle('auth:session', async () => {
   try {
     const session = loadSession();
@@ -577,6 +601,12 @@ ipcMain.handle('auth:session', async () => {
     });
 
     if (error) {
+      console.log(`[Auth] No se pudo restaurar la sesion: ${error.message}`);
+      // Sesion invalida (no es falta de internet): pedir login de nuevo
+      if (/refresh token|invalid|expired|not found/i.test(error.message || '') && !/fetch|network|timeout/i.test(error.message || '')) {
+        clearSession();
+        return null;
+      }
       // Try offline mode
       const db = getDb();
       const cached = loadTierCache(db, session.user?.id);
@@ -707,8 +737,32 @@ ipcMain.handle('payment:history', async () => {
 // Saldo SMM del user (smm_balances)
 ipcMain.handle('user:get-balance', async () => {
   if (!currentUser) return { balance: 0 };
+  const supabase = getSupabase();
+  // 1) Vía servidor de la web: smm_balances está cerrada por RLS para lectura
+  //    directa desde la app (auditoría de seguridad 2026-10-09).
   try {
-    const supabase = getSupabase();
+    let accessToken = null;
+    try {
+      const { data } = await supabase.auth.getSession();
+      accessToken = data?.session?.access_token || null;
+    } catch { /* noop */ }
+    if (!accessToken) accessToken = loadSession()?.access_token || null;
+    if (accessToken) {
+      const res = await fetch('https://www.trustmind.online/api/desktop/balance', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data?.balance === 'number') return { balance: data.balance };
+      } else {
+        console.log(`[Saldo] API respondio ${res.status}`);
+      }
+    }
+  } catch (err) {
+    console.log(`[Saldo] Error API: ${err.message}`);
+  }
+  // 2) Respaldo: lectura directa (por si la API no esta disponible)
+  try {
     const { data, error } = await supabase
       .from('smm_balances')
       .select('balance')
