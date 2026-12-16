@@ -828,8 +828,7 @@ ipcMain.handle('profiles:list', () => {
 ipcMain.handle('profiles:create', (_, profile) => {
   if (cachedTier !== 'pro') {
     const db = getDb();
-    const count = db.prepare('SELECT COUNT(*) as c FROM profiles').get().c;
-    if (count >= FREE_PROFILE_LIMIT) return { error: 'PROFILE_LIMIT', limit: FREE_PROFILE_LIMIT };
+    if (countProfilesAndBrowsers(db) >= FREE_PROFILE_LIMIT) return { error: 'PROFILE_LIMIT', limit: FREE_PROFILE_LIMIT };
   }
   const db = getDb();
   const id = require('uuid').v4();
@@ -924,6 +923,100 @@ ipcMain.handle('browser:status', () => {
     running.push(id);
   }
   return running;
+});
+
+// ─── IPC: Navegadores sin cuenta (multinavegador antidetect) ──────
+// Perfiles de navegador con proxy + huella propios, SIN cuenta ni auto-login.
+// Viven en la tabla `browsers` para no mezclarse con automatizaciones.
+
+// Plan gratis: cuentas + navegadores suman al mismo límite
+function countProfilesAndBrowsers(db) {
+  const p = db.prepare('SELECT COUNT(*) as c FROM profiles').get().c;
+  const b = db.prepare('SELECT COUNT(*) as c FROM browsers').get().c;
+  return p + b;
+}
+
+const BROWSER_FIELDS = ['name', 'start_url', 'device_type', 'device_model', 'proxy_type', 'proxy_host', 'proxy_port', 'proxy_user', 'proxy_pass', 'user_agent', 'timezone', 'notes'];
+
+function decryptBrowser(row) {
+  if (!row) return row;
+  const dec = { ...row };
+  if (dec.proxy_pass) dec.proxy_pass = decryptField(dec.proxy_pass) || dec.proxy_pass;
+  return dec;
+}
+
+ipcMain.handle('browsers:device-options', () => require('./src/browser/devices').DEVICE_OPTIONS);
+
+ipcMain.handle('browsers:list', () => {
+  const db = getDb();
+  return db.prepare('SELECT * FROM browsers ORDER BY created_at DESC').all().map(decryptBrowser);
+});
+
+ipcMain.handle('browsers:create', (_, data = {}) => {
+  const db = getDb();
+  if (cachedTier !== 'pro' && countProfilesAndBrowsers(db) >= FREE_PROFILE_LIMIT) {
+    return { error: 'PROFILE_LIMIT', limit: FREE_PROFILE_LIMIT };
+  }
+  const name = String(data.name || '').trim();
+  if (!name) return { error: 'El nombre es requerido' };
+  const id = require('uuid').v4();
+  db.prepare(`
+    INSERT INTO browsers (id, name, start_url, device_type, device_model, proxy_type, proxy_host, proxy_port, proxy_user, proxy_pass, user_agent, timezone, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    name,
+    String(data.start_url || '').trim(),
+    data.device_type || 'windows',
+    data.device_model || '',
+    data.proxy_type || 'http',
+    data.proxy_host || '',
+    data.proxy_port || '',
+    data.proxy_user || '',
+    data.proxy_pass ? encryptField(data.proxy_pass) : '',
+    data.user_agent || '',
+    data.timezone || 'America/Lima',
+    data.notes || ''
+  );
+  return decryptBrowser(db.prepare('SELECT * FROM browsers WHERE id = ?').get(id));
+});
+
+ipcMain.handle('browsers:update', (_, id, updates = {}) => {
+  const db = getDb();
+  const safe = {};
+  for (const [k, v] of Object.entries(updates)) {
+    if (BROWSER_FIELDS.includes(k)) safe[k] = v;
+  }
+  if (safe.name !== undefined && !String(safe.name).trim()) return { error: 'El nombre es requerido' };
+  if (safe.proxy_pass) safe.proxy_pass = encryptField(safe.proxy_pass);
+  if (Object.keys(safe).length === 0) return { error: 'No valid fields' };
+  const fields = Object.keys(safe).map((k) => `${k} = ?`).join(', ');
+  db.prepare(`UPDATE browsers SET ${fields}, updated_at = datetime('now') WHERE id = ?`).run(...Object.values(safe), id);
+  return decryptBrowser(db.prepare('SELECT * FROM browsers WHERE id = ?').get(id));
+});
+
+ipcMain.handle('browsers:delete', async (_, id) => {
+  const db = getDb();
+  try { await closeBrowser(id); } catch { /* no estaba abierto */ }
+  db.prepare('DELETE FROM browsers WHERE id = ?').run(id);
+  try {
+    fs.rmSync(path.join(app.getPath('userData'), 'browser-profiles', id), { recursive: true, force: true });
+  } catch { /* noop */ }
+  return { success: true };
+});
+
+ipcMain.handle('browsers:launch', async (_, id) => {
+  try {
+    const db = getDb();
+    const row = decryptBrowser(db.prepare('SELECT * FROM browsers WHERE id = ?').get(id));
+    if (!row) return { success: false, error: 'Navegador no encontrado' };
+    console.log(`[Browser] Abriendo navegador sin cuenta ${row.name}...`);
+    await launchBrowser({ ...row, kind: 'browser' });
+    return { success: true, status: 'running' };
+  } catch (err) {
+    console.error(`[Browser] Error abriendo navegador ${id}:`, err.message);
+    return { success: false, error: err.message };
+  }
 });
 
 // ─── IPC: Proxy Import ─────────────────────────────────────────────

@@ -18,6 +18,13 @@ contextBridge.exposeInMainWorld('api', {
   launchBrowser: (profileId) => ipcRenderer.invoke('browser:launch', profileId),
   closeBrowser: (profileId) => ipcRenderer.invoke('browser:close', profileId),
   getBrowserStatus: () => ipcRenderer.invoke('browser:status'),
+  // Navegadores sin cuenta (multinavegador)
+  listBrowsers: () => ipcRenderer.invoke('browsers:list'),
+  getDeviceOptions: () => ipcRenderer.invoke('browsers:device-options'),
+  createBrowserProfile: (data) => ipcRenderer.invoke('browsers:create', data),
+  updateBrowserProfile: (id, data) => ipcRenderer.invoke('browsers:update', id, data),
+  deleteBrowserProfile: (id) => ipcRenderer.invoke('browsers:delete', id),
+  launchBrowserProfile: (id) => ipcRenderer.invoke('browsers:launch', id),
 
   // Proxies
   importProxies: (text) => ipcRenderer.invoke('proxies:import', text),

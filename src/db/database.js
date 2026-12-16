@@ -55,6 +55,32 @@ function initDatabase() {
     db.exec("ALTER TABLE profiles ADD COLUMN account_status_msg TEXT DEFAULT ''");
   }
 
+  // Navegadores sin cuenta (multinavegador antidetect): proxy + huella propios, sin login
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS browsers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      start_url TEXT DEFAULT '',
+      device_type TEXT DEFAULT 'windows',
+      device_model TEXT DEFAULT '',
+      proxy_type TEXT DEFAULT 'http',
+      proxy_host TEXT DEFAULT '',
+      proxy_port TEXT DEFAULT '',
+      proxy_user TEXT DEFAULT '',
+      proxy_pass TEXT DEFAULT '',
+      user_agent TEXT DEFAULT '',
+      timezone TEXT DEFAULT 'America/Lima',
+      notes TEXT DEFAULT '',
+      created_at DATETIME DEFAULT (datetime('now')),
+      updated_at DATETIME DEFAULT (datetime('now'))
+    );
+  `);
+
+  // Migración: columnas de dispositivo simulado (por si la tabla ya existía)
+  const browserCols = db.prepare('PRAGMA table_info(browsers)').all().map((c) => c.name);
+  if (!browserCols.includes('device_type')) db.exec("ALTER TABLE browsers ADD COLUMN device_type TEXT DEFAULT 'windows'");
+  if (!browserCols.includes('device_model')) db.exec("ALTER TABLE browsers ADD COLUMN device_model TEXT DEFAULT ''");
+
   // Table for extracted followers
   db.exec(`
     CREATE TABLE IF NOT EXISTS extracted_followers (

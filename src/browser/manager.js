@@ -6,6 +6,7 @@ const { generateTOTP } = require('./totp');
 const { generateFingerprint, getFingerprintScript } = require('./fingerprint');
 const { fetchCodeWithRetries } = require('./email-code-fetcher');
 const { getDb } = require('../db/database');
+const { buildDevice } = require('./devices');
 
 // Map of profileId -> { context, browser }
 const activeBrowsers = new Map();
@@ -364,6 +365,13 @@ function findChromiumPath() {
   return null;
 }
 
+function normalizeStartUrl(raw) {
+  const url = String(raw || '').trim();
+  if (!url) return 'https://www.google.com/';
+  if (/^https?:\/\//i.test(url)) return url;
+  return 'https://' + url;
+}
+
 async function launchBrowser(profile) {
   if (activeBrowsers.has(profile.id)) {
     throw new Error('Este perfil ya tiene un navegador abierto');
@@ -371,14 +379,20 @@ async function launchBrowser(profile) {
 
   const profileDir = getProfileDir(profile.id);
 
+  // Navegador sin cuenta: dispositivo simulado con huella coherente y fija
+  let device = profile.kind === 'browser'
+    ? buildDevice(profile.device_type, profile.id, profile.timezone, { model: profile.device_model })
+    : null;
+
   // Persistent user-agent: use stored UA from profile, or pick a random one
   // and save it to the DB so subsequent launches use the same UA
-  let userAgent = profile.user_agent;
+  let userAgent = device ? device.userAgent : profile.user_agent;
   if (!userAgent) {
     userAgent = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
     try {
       const db = getDb();
-      db.prepare('UPDATE profiles SET user_agent = ?, updated_at = datetime(\'now\') WHERE id = ?')
+      const uaTable = profile.kind === 'browser' ? 'browsers' : 'profiles';
+      db.prepare(`UPDATE ${uaTable} SET user_agent = ?, updated_at = datetime('now') WHERE id = ?`)
         .run(userAgent, profile.id);
       console.log(`[Browser] Assigned persistent user-agent to profile ${profile.name}`);
     } catch (err) {
@@ -432,6 +446,11 @@ async function launchBrowser(profile) {
   if (!executablePath) {
     executablePath = findChromiumPath();
   }
+  if (device) {
+    // Rearmar con la versión real del Chrome que se abrirá (UA coherente)
+    device = buildDevice(profile.device_type, profile.id, profile.timezone, { model: profile.device_model, executablePath });
+    userAgent = device.userAgent;
+  }
   if (!executablePath) {
     throw new Error(
       'No se encontró Chrome/Chromium instalado. Instala Google Chrome para continuar.'
@@ -446,7 +465,9 @@ async function launchBrowser(profile) {
       '--disable-infobars',
       '--no-first-run',
       '--no-default-browser-check',
-      `--window-size=${BROWSER_WIDTH},${BROWSER_HEIGHT}`,
+      device
+        ? `--window-size=${device.windowSize.width},${device.windowSize.height}`
+        : `--window-size=${BROWSER_WIDTH},${BROWSER_HEIGHT}`,
       '--password-store=basic',
       '--disable-save-password-bubble',
       '--disable-notifications',
@@ -506,6 +527,7 @@ async function launchBrowser(profile) {
     ...launchOptions,
     userAgent,
     viewport: { width: BROWSER_WIDTH, height: BROWSER_HEIGHT },
+    ...(device ? device.contextOptions : {}),
     locale: 'es-419',
     timezoneId: profile.timezone || 'America/Lima',
     colorScheme: 'dark',
@@ -515,7 +537,7 @@ async function launchBrowser(profile) {
   });
 
   // Generate unique fingerprint for this profile
-  const fingerprint = generateFingerprint();
+  const fingerprint = device ? device.fingerprint : generateFingerprint();
   fingerprint.timezone = profile.timezone || 'America/Lima';
   const fpScript = getFingerprintScript(fingerprint);
 
@@ -580,6 +602,9 @@ async function launchBrowser(profile) {
 
   activeBrowsers.set(profile.id, { context });
 
+  // Navegador sin cuenta: no tocar popups ni cerrar por "baneo" (es navegación libre)
+  const isBrowserOnly = profile.kind === 'browser';
+
   // Auto-dismiss Instagram popups on every page (Not Now, Notifications, etc.)
   // NOTE: Do NOT auto-dismiss on challenge/checkpoint/two_factor pages
   const dismissPopups = async (p) => {
@@ -608,6 +633,7 @@ async function launchBrowser(profile) {
 
   // Run popup dismisser periodically on active pages
   const popupInterval = setInterval(async () => {
+    if (isBrowserOnly) { clearInterval(popupInterval); return; }
     try {
       const entry = activeBrowsers.get(profile.id);
       if (!entry) { clearInterval(popupInterval); return; }
@@ -619,10 +645,11 @@ async function launchBrowser(profile) {
   context.on('close', () => clearInterval(popupInterval));
 
   // Set up ban detection monitor on all pages (catches post-login bans)
-  setupBanMonitor(context, profile);
+  if (!isBrowserOnly) setupBanMonitor(context, profile);
 
   // Position the browser window in a grid layout
-  try {
+  // (los navegadores sin cuenta usan el tamaño de su dispositivo, no la grilla)
+  if (!device) try {
     const pos = getNextGridPosition();
     const page = context.pages()[0];
     if (page) {
@@ -640,7 +667,22 @@ async function launchBrowser(profile) {
 
   // Auto-login to Instagram if credentials are set
   // Always attempt login — handles both fresh login and "Continue as..." popup
-  if (profile.ig_user && profile.ig_pass) {
+  if (isBrowserOnly) {
+    // Navegador sin cuenta: abrir la página de inicio elegida (vacía = Google)
+    const openStart = async () => {
+      try {
+        await new Promise((r) => setTimeout(r, 1000));
+        const entry = activeBrowsers.get(profile.id);
+        if (!entry) return;
+        let page = entry.context.pages()[0];
+        if (!page) page = await entry.context.newPage();
+        await page.goto(normalizeStartUrl(profile.start_url), { waitUntil: 'load', timeout: 30000 });
+      } catch {
+        // Ignorar errores de navegación (proxy lento, etc.)
+      }
+    };
+    openStart();
+  } else if (profile.ig_user && profile.ig_pass) {
     const loginAsync = async () => {
       try {
         await new Promise((r) => setTimeout(r, 2000));

@@ -132,6 +132,37 @@ function getFingerprintScript(fingerprint) {
     configurable: true
   });
 
+  // Táctil (solo si el dispositivo simulado lo define)
+  if (typeof fp.maxTouchPoints === 'number') {
+    Object.defineProperty(navigator, 'maxTouchPoints', {
+      get: function() { return fp.maxTouchPoints; },
+      configurable: true
+    });
+  }
+
+  // Client Hints (navigator.userAgentData) coherentes con el dispositivo simulado
+  if (fp.uaData !== undefined && 'userAgentData' in navigator) {
+    if (fp.uaData === null) {
+      Object.defineProperty(Navigator.prototype, 'userAgentData', { get: function() { return undefined; }, configurable: true });
+    } else {
+      const realUad = navigator.userAgentData;
+      const brands = realUad ? realUad.brands : [];
+      const fakeUad = {
+        brands: brands,
+        mobile: fp.uaData.mobile,
+        platform: fp.uaData.platform,
+        getHighEntropyValues: function(hints) {
+          const base = realUad ? realUad.getHighEntropyValues(hints) : Promise.resolve({});
+          return base.then(function(v) {
+            return Object.assign({}, v, { mobile: fp.uaData.mobile, platform: fp.uaData.platform });
+          });
+        },
+        toJSON: function() { return { brands: brands, mobile: fp.uaData.mobile, platform: fp.uaData.platform }; },
+      };
+      Object.defineProperty(Navigator.prototype, 'userAgentData', { get: function() { return fakeUad; }, configurable: true });
+    }
+  }
+
   // Override navigator.hardwareConcurrency
   Object.defineProperty(navigator, 'hardwareConcurrency', {
     get: function() { return fp.hardwareConcurrency; },
